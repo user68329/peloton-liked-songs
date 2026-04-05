@@ -8,15 +8,14 @@ Scans your workout history via the unofficial Peloton API, pulls the
 playlist for each class, and collects every song where liked=true.
 
 Usage:
-    python3 peloton_liked_songs.py
-
-You'll be prompted for your session cookie (from browser DevTools).
-Output: peloton_liked_songs.csv
+    python3 peloton_liked_songs.py                          # export liked songs
+    python3 peloton_liked_songs.py --compare apple_music.txt  # find missing songs
 
 Requirements:
     pip install requests
 """
 
+import argparse
 import requests
 import csv
 import json
@@ -238,7 +237,100 @@ def export_csv(songs: list, filename: str):
     print(f"\n  ✅ Exported {len(songs)} songs to: {filename}")
 
 
-def main():
+def normalize(text: str) -> str:
+    """Lowercase and strip parentheticals/brackets for fuzzy matching."""
+    import re
+    text = text.lower().strip()
+    text = re.sub(r"\s*[\(\[].*?[\)\]]", "", text)  # remove (remix), [feat. X], etc.
+    text = re.sub(r"[^\w\s]", "", text)              # remove punctuation
+    return " ".join(text.split())                     # collapse whitespace
+
+
+def load_apple_music_export(filepath: str) -> list[dict]:
+    """Parse an Apple Music playlist export (UTF-16 tab-delimited with CR line endings)."""
+    with open(filepath, "rb") as f:
+        raw = f.read()
+
+    # Detect encoding — Apple Music exports are typically UTF-16
+    for encoding in ("utf-16", "utf-8-sig", "utf-8"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+    else:
+        print(f"  ❌ Could not decode {filepath}")
+        sys.exit(1)
+
+    # Handle CR-only line endings (classic Mac style from Apple Music exports)
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").strip().split("\n")
+    if not lines:
+        return []
+
+    headers = lines[0].split("\t")
+    try:
+        name_idx = headers.index("Name")
+        artist_idx = headers.index("Artist")
+    except ValueError:
+        print(f"  ❌ Expected 'Name' and 'Artist' columns in {filepath}")
+        print(f"  Found columns: {headers[:5]}...")
+        sys.exit(1)
+
+    songs = []
+    for line in lines[1:]:
+        fields = line.split("\t")
+        if len(fields) > max(name_idx, artist_idx):
+            songs.append({
+                "name": fields[name_idx].strip(),
+                "artist": fields[artist_idx].strip(),
+            })
+    return songs
+
+
+def compare_with_apple_music(peloton_csv: str, apple_music_file: str, output_csv: str):
+    """Find Peloton liked songs that are missing from an Apple Music playlist."""
+    # Load Peloton songs
+    with open(peloton_csv, newline="", encoding="utf-8") as f:
+        peloton_songs = list(csv.DictReader(f))
+
+    if not peloton_songs:
+        print(f"  ❌ No songs found in {peloton_csv}")
+        print("  Run the export first: python3 peloton_liked_songs.py")
+        sys.exit(1)
+
+    # Load Apple Music songs
+    apple_songs = load_apple_music_export(apple_music_file)
+    print(f"  Peloton liked songs:  {len(peloton_songs)}")
+    print(f"  Apple Music playlist: {len(apple_songs)}")
+
+    # Build a set of normalized Apple Music titles for matching
+    apple_titles = set()
+    for s in apple_songs:
+        apple_titles.add(normalize(s["name"]))
+        # Also index by "artist - title" for tighter matching
+        apple_titles.add(f"{normalize(s['artist'])}|{normalize(s['name'])}")
+
+    # Find missing songs
+    missing = []
+    for song in peloton_songs:
+        title_norm = normalize(song["title"])
+        artist_norm = normalize(song["artist"].split(",")[0])  # first artist only
+        tight_key = f"{artist_norm}|{title_norm}"
+
+        if title_norm not in apple_titles and tight_key not in apple_titles:
+            missing.append(song)
+
+    if not missing:
+        print("\n  ✅ All Peloton liked songs are in your Apple Music playlist!")
+        return
+
+    # Write missing songs
+    export_csv(missing, output_csv)
+    print(f"  {len(missing)} songs not found in Apple Music playlist")
+
+
+def do_export(args):
+    """Export liked songs from Peloton."""
     print("=" * 60)
     print("  Peloton Liked Songs Exporter")
     print("=" * 60)
@@ -289,7 +381,8 @@ def main():
         sys.exit(0)
 
     # Export
-    export_csv(liked, "peloton_liked_songs.csv")
+    output = args.output
+    export_csv(liked, output)
 
     # Summary
     print(f"\n{'=' * 60}")
@@ -302,6 +395,54 @@ def main():
         print(f"    {count:3d}x  {artist}")
 
     print("")
+
+
+def do_compare(args):
+    """Compare Peloton export against Apple Music playlist."""
+    print("=" * 60)
+    print("  Peloton ↔ Apple Music Comparison")
+    print("=" * 60 + "\n")
+    compare_with_apple_music(args.peloton_csv, args.apple_music, args.output)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Export liked songs from Peloton and compare with Apple Music."
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    # Export subcommand (default behavior)
+    export_parser = subparsers.add_parser("export", help="Export liked songs from Peloton")
+    export_parser.add_argument(
+        "-o", "--output", default="peloton_liked_songs.csv",
+        help="Output CSV file (default: peloton_liked_songs.csv)",
+    )
+
+    # Compare subcommand
+    compare_parser = subparsers.add_parser(
+        "compare", help="Find Peloton songs missing from Apple Music"
+    )
+    compare_parser.add_argument(
+        "apple_music", help="Apple Music playlist export file (.txt from Music.app)"
+    )
+    compare_parser.add_argument(
+        "--peloton-csv", default="peloton_liked_songs.csv",
+        help="Peloton export CSV (default: peloton_liked_songs.csv)",
+    )
+    compare_parser.add_argument(
+        "-o", "--output", default="missing_from_apple_music.csv",
+        help="Output CSV for missing songs (default: missing_from_apple_music.csv)",
+    )
+
+    args = parser.parse_args()
+
+    if args.command == "compare":
+        do_compare(args)
+    else:
+        # Default to export if no subcommand given
+        if args.command is None:
+            args.output = "peloton_liked_songs.csv"
+        do_export(args)
 
 
 if __name__ == "__main__":
